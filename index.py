@@ -1,10 +1,16 @@
 import boto3
 import os
 import json
+import re
 import uuid
 from botocore.config import Config
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
+
+
+def reserved(key):
+    return not isinstance(key, str) or bool(re.search(
+        r'(^|/)outbox(/|$)|(^|/)\.{1,2}(/|$)|\\|%2f|%5c|%2e|[\x00-\x1f]', key, re.I))
 
 def datetime_handler(x):
     if isinstance(x, datetime):
@@ -69,6 +75,11 @@ def handler(event, context):
         prefix = str(folder or '').strip().lstrip('/')
         if prefix and not prefix.endswith('/'):
             prefix += '/'
+        denied = {'statusCode': 403, 'headers': headers, 'body': json.dumps({'error': 'Protected path'})}
+        if reserved(prefix) or any(reserved(params[k]) for k in ('set_tag', 'remove_tag', 'download') if k in params):
+            return denied
+        if params.get('tag_key') == 'outbox':
+            return denied
 
         is_list = str(params.get('list', '')).lower() in ('true', '1', 't', 'yes', 'y')
         if is_list:
@@ -82,11 +93,12 @@ def handler(event, context):
             for page in page_iterator:
                 if 'CommonPrefixes' in page:
                     for cp in page['CommonPrefixes']:
-                        folders.add(cp['Prefix'])
+                        if not reserved(cp['Prefix']):
+                            folders.add(cp['Prefix'])
 
                 if 'Contents' in page:
                     for obj in page['Contents']:
-                        if obj['Key'] == prefix:
+                        if obj['Key'] == prefix or reserved(obj['Key']):
                             continue
                         file_keys.append(obj)
 
@@ -124,6 +136,8 @@ def handler(event, context):
                 return {'statusCode': 400, 'headers': headers, 'body': json.dumps({'error': "tag_key and tag_value required"})}
 
             tagging = s3_client.get_object_tagging(Bucket=bucket, Key=key)
+            if any(t['Key'] == 'outbox' for t in tagging.get('TagSet', [])):
+                return denied
             new_tag_set = [t for t in tagging.get('TagSet', []) if t['Key'] != tag_key]
             new_tag_set.append({'Key': tag_key, 'Value': str(tag_value)})
             s3_client.put_object_tagging(Bucket=bucket, Key=key, Tagging={'TagSet': new_tag_set})
@@ -136,6 +150,8 @@ def handler(event, context):
                 return {'statusCode': 400, 'headers': headers, 'body': json.dumps({'error': "tag_key required"})}
 
             tagging = s3_client.get_object_tagging(Bucket=bucket, Key=key)
+            if any(t['Key'] == 'outbox' for t in tagging.get('TagSet', [])):
+                return denied
             new_tag_set = [t for t in tagging.get('TagSet', []) if t['Key'] != tag_to_remove]
             s3_client.put_object_tagging(Bucket=bucket, Key=key, Tagging={'TagSet': new_tag_set})
             return {'statusCode': 200, 'headers': headers, 'body': json.dumps({'success': True})}
@@ -164,6 +180,8 @@ def handler(event, context):
 
             final_file_name = str(file_name or uuid.uuid4()).strip().lstrip('/')
             key = prefix + final_file_name if prefix and not final_file_name.startswith(prefix) else final_file_name
+            if reserved(key):
+                return denied
             url = s3_client.generate_presigned_url('put_object', Params={'Bucket': bucket, 'Key': key, 'IfNoneMatch': '*'}, ExpiresIn=3600)
             return {'statusCode': 200, 'headers': headers, 'body': json.dumps({'upload_url': url, 'key': key})}
 

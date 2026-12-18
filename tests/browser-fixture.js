@@ -6,6 +6,12 @@ window.fetch = async (url, options) => {
     const answer = data => ({ ok: true, json: async () => data });
     if (action === 'capabilities') return answer({ apiVersion: 2, actions: ['get-object-tagging'] });
     if (action === 'get-download-url') return answer({});
+    if (action === 'list-messages') return answer({ cursor: null, items: [
+        { id: '1'.repeat(64), createdAt: new Date().toISOString(), type: 'production_task',
+          status: 'confirmed', mid: 'mid.demo', text: 'Производственное задание не принято.\nПроверьте GTIN в 1С.' },
+        { id: '2'.repeat(64), createdAt: new Date().toISOString(), type: 'report-validation',
+          status: 'post_started', text: 'Отчёт пуст. Повторите сканирование.' }
+    ] });
     if (action === 'list-objects-v2') {
         await new Promise(resolve => setTimeout(resolve, 600));
         return answer({ KeyCount: 45, Contents: Array.from({ length: 45 }, (_, i) => ({

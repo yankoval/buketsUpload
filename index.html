@@ -195,6 +195,22 @@
         @media (prefers-reduced-motion: reduce) {
             .signjs-widget-frame { transition: none; }
         }
+        #messages { margin: 1.25rem 0; border: 1px solid #cedce5; border-radius: 12px; color: #173549; }
+        #messages summary { cursor: pointer; padding: .8rem 1rem; font-weight: 650; }
+        #messages summary small { font-weight: 400; color: #506878; margin-left: .6rem; }
+        #messages .toolbar, #messages article header { display:flex; gap:.55rem; align-items:center; flex-wrap:wrap; }
+        #messages .toolbar { padding: 0 1rem .8rem; }
+        #messages input { flex: 1; min-width: 10rem; }
+        #messages :is(input, select, button) { padding:.45rem .65rem; border:1px solid #bacbd4; border-radius:6px; font:inherit; }
+        #messages button { background:#f3f8fc; cursor:pointer; color:#175883; }
+        #messages button:disabled { opacity:.6; cursor:wait; }
+        #messages article { border-top: 1px solid #dbe4ea; padding:1rem; overflow-wrap:anywhere; }
+        #messages article header { color:#4f6674; font-size:.87rem; }
+        #messages article header span { background:#fff2cf; border-radius:5px; padding:.1rem .45rem; color:#754913; }
+        #messages article header span[data-state="confirmed"] { background:#ddf5ef; color:#14614e; }
+        #messages article p { white-space:pre-wrap; margin:.7rem 0 0; line-height:1.45; }
+        #message-count { color:#4f6674; font-size:.9rem; }
+        #message-list { max-height:60vh; overflow:auto; }
     </style>
 </head>
 <body>
@@ -232,6 +248,26 @@
         <label>API key <input id="browser-api-key" type="password" autocomplete="off"></label>
         <button onclick="saveBrowserAPI()">Сохранить и подключить</button>
         <p>URL и ключ сохраняются в этом браузере и используются также модулем SignJS.</p>
+    </details>
+
+    <details id="messages" lang="ru">
+        <summary>Сообщения <small>За последние 7 дней</small></summary>
+        <div class="toolbar">
+            <input id="message-query" type="search" placeholder="Поиск по загруженным сообщениям" aria-label="Поиск по загруженным сообщениям">
+            <select id="message-filter" aria-label="Статус в MAX">
+                <option value="">Все статусы</option>
+                <option value="pending">В очереди</option>
+                <option value="post_started">Ждёт подтверждения</option>
+                <option value="confirmed">Подтверждено</option>
+                <option value="unknown">Статус неизвестен</option>
+            </select>
+            <button type="button" id="message-refresh">Обновить</button>
+        </div>
+        <div id="message-list" aria-label="Лента сообщений"></div>
+        <div class="toolbar">
+            <span role="status" id="message-count"></span>
+            <button type="button" id="message-more" hidden>Показать ещё</button>
+        </div>
     </details>
 
     <div class="upload-section">
@@ -1158,6 +1194,95 @@
 
         window.onhashchange = () => fetchItems();
         fetchItems();
+    </script>
+    <script>
+    (() => {
+        const panel = document.getElementById('messages');
+        const get = id => document.getElementById('message-' + id);
+        const list = get('list'), count = get('count'), query = get('query');
+        const filter = get('filter'), more = get('more'), refresh = get('refresh');
+        const labels = { pending: 'В очереди', post_started: 'Ждёт подтверждения',
+            confirmed: 'Подтверждено', unknown: 'Статус неизвестен' };
+        const entries = new Map();
+        let cursor, request;
+        function append(parent, tag, text) {
+            const node = document.createElement(tag);
+            node.textContent = text;
+            parent.appendChild(node);
+            return node;
+        }
+        async function download(item, button) {
+            button.disabled = true;
+            try {
+                const file = await apiCall('message-attachment', { Bucket: BUCKET, id: item.id });
+                if (!panel.open) return;
+                const link = document.createElement('a');
+                link.download = file.filename;
+                link.href = URL.createObjectURL(new Blob([file.text], { type: 'text/plain;charset=utf-8' }));
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+            } catch {
+                count.textContent = 'Не удалось получить вложение. Обновите ленту.';
+            } finally { button.disabled = false; }
+        }
+        function render() {
+            list.replaceChildren();
+            const search = query.value.trim().toLowerCase();
+            for (const item of entries.values()) {
+                if (filter.value && filter.value !== item.status) continue;
+                if (![item.text, item.id, item.mid || ''].some(value => value.toLowerCase().includes(search))) continue;
+                const article = append(list, 'article', '');
+                const header = append(article, 'header', '');
+                append(header, 'strong', item.type === 'production_task' ? 'Задание' : 'Отчёт или квитанция');
+                append(header, 'time', new Date(item.createdAt).toLocaleString('ru-RU'));
+                append(header, 'span', 'MAX · ' + labels[item.status]).dataset.state = item.status;
+                append(article, 'p', item.text);
+                if (item.mid) append(article, 'small', 'MID ' + item.mid);
+                if (item.hasAttachment) {
+                    const button = append(article, 'button', 'Скачать список коробов (.txt)');
+                    button.onclick = () => download(item, button);
+                }
+            }
+            count.textContent = entries.size ? 'Показано ' + list.childElementCount + ' из ' + entries.size :
+                cursor ? 'На этой странице нет доступных сообщений.' : 'За неделю сообщений нет.';
+            more.hidden = !cursor;
+        }
+        async function load(extend) {
+            request?.abort();
+            const pending = request = new AbortController();
+            more.disabled = refresh.disabled = true;
+            if (!extend) {
+                entries.clear();
+                list.replaceChildren();
+                cursor = undefined;
+                more.hidden = true;
+            }
+            count.textContent = 'Загружаем сообщения…';
+            try {
+                const page = await apiCall('list-messages', { Bucket: BUCKET, cursor }, pending.signal);
+                if (pending.signal.aborted) return;
+                for (const item of page.items) entries.set(item.id, item);
+                cursor = page.cursor;
+                render();
+            } catch (error) {
+                if (!pending.signal.aborted) count.textContent = error.status === 403 ?
+                    'Нет доступа к ленте. Проверьте разрешения ключа API.' :
+                    'Лента недоступна. Проверьте подключение и поддержку сообщений в API.';
+            } finally {
+                if (request === pending) more.disabled = refresh.disabled = false;
+            }
+        }
+        panel.ontoggle = () => {
+            if (panel.open) return load(false);
+            request?.abort();
+            entries.clear();
+            list.replaceChildren();
+            query.value = filter.value = count.textContent = '';
+        };
+        refresh.onclick = () => load(false);
+        more.onclick = () => load(true);
+        query.oninput = filter.onchange = render;
+    })();
     </script>
 </body>
 </html>
